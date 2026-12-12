@@ -7,28 +7,26 @@ data class BootSetStatus(
     val stagedThisBootIndex: Int?,
     val firmwareIndex: Int?,
     val scmiInferredIndex: Int? = null,
-    val scmiInferenceSummary: String? = null,
 ) {
-    /** Firmware cleared SDAM2 to 0 on reboot right after the user explicitly restored Set 1. */
-    val stockResetToZeroAfterSet1: Boolean
-        get() = previousTargetIndex == 1 && firstSdamIndex == 0
+    /** 本次开机应用内自动补写已把 SDAM 写回上次目标档（staged 与 previousTarget 相同）。仅作来源标注。 */
+    val autoRestoredThisBoot: Boolean
+        get() = stagedThisBootIndex != null && previousTargetIndex != null &&
+            stagedThisBootIndex == previousTargetIndex
 
+    /** 补写档与 SCMI 实测不一致：SDAM 写了，但固件可能没真正应用该档。 */
+    val scmiConflictsWithRestored: Boolean
+        get() = autoRestoredThisBoot && scmiInferredIndex != null &&
+            stagedThisBootIndex != null && scmiInferredIndex != stagedThisBootIndex
+
+    /** 事实保留：上次目标与本次首次读回确实不同（不因补写而抹掉）。 */
     val rebootReadbackMismatch: Boolean
         get() = previousTargetIndex != null && firstSdamIndex != null &&
-            previousTargetIndex != firstSdamIndex && !stockResetToZeroAfterSet1
-
-    private val sdamConfirmedIndex: Int?
-        get() = when {
-            rebootReadbackMismatch -> null
-            firstSdamIndex != null && firstSdamIndex in 1..7 -> firstSdamIndex
-            stockResetToZeroAfterSet1 -> 1
-            else -> null
-        }
+            previousTargetIndex != firstSdamIndex
 
     /** True when SDAM alone could not confirm the running Set, so live SCMI verified it against baseline. */
     val inferredFromScmi: Boolean
         get() = firmwareIndex == null &&
-            sdamConfirmedIndex == null &&
+            !(firstSdamIndex != null && firstSdamIndex in 1..7 && !rebootReadbackMismatch) &&
             scmiInferredIndex != null && scmiInferredIndex in 1..7
 
     /** True when SDAM kept an undervolt Set across reboot, yet live SCMI still matches stock Set 1. */
@@ -39,7 +37,8 @@ data class BootSetStatus(
 
     val runningIndex: Int?
         get() = firmwareIndex
-            ?: sdamConfirmedIndex
+            ?: stagedThisBootIndex?.takeIf { it in 1..7 && autoRestoredThisBoot }
+            ?: firstSdamIndex?.takeIf { it in 1..7 && !rebootReadbackMismatch }
             ?: scmiInferredIndex?.takeIf { it in 1..7 }
 
     /** Use the SCMI inference when it is the only evidence or differs from the SDAM-based Set. */

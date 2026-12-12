@@ -158,12 +158,13 @@ internal class RootBackend(private val context: Context) {
             ) + listOfNotNull(pdpCdbSha256?.takeIf { cpussIndex != 1 }),
         )
         val kv = BackendOutput(output).values
-        check(kv["SDAM_CPUSS_IDX"] == cpussIndex.toString() && kv["SDAM_GLOBAL_IDX"] == globalIndex.toString()) {
+        // 后端写入时 Global 跟随档位（byte = (CPUSS<<4)|Global|0x88），因此回读应与 CPUSS 一致。
+        check(kv["SDAM_CPUSS_IDX"] == cpussIndex.toString() && kv["SDAM_GLOBAL_IDX"] == cpussIndex.toString()) {
             "写后读数与确认的 CPU / Global 档位不符，请刷新核对"
         }
         return OverrideWriteResult(
             sdamCpussIndex = cpussIndex,
-            sdamGlobalIndex = globalIndex,
+            sdamGlobalIndex = cpussIndex,
             reg7151Hex = kv["REG_7151"]?.takeIf { it != "unavailable" },
         )
     }
