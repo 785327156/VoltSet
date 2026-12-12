@@ -170,18 +170,22 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         val points = ScmiPlanParser.parseCsv(csv, snap.isSm8850, snap.qualityReport?.coefficients.orEmpty())
         check(points.any { it.domain == 0 } && points.any { it.domain == 1 }) { "原厂基线缺少完整的 CPU 集群数据" }
         val estimates = VoltageSetEstimator.estimateAll(snap.pdpCdb?.sets.orEmpty(), points, snap.pdpHardwareLimits)
-        val scmiInferred = VoltageSetEstimator.inferRunningSetFromScmi(
+        val scmiHints = listOfNotNull(
+            snap.bootSet.previousTargetIndex,
+            snap.bootSet.firstSdamIndex?.let { if (it == 0) 1 else it.takeIf { idx -> idx in 1..7 } },
+        ).distinct()
+        val scmiInference = VoltageSetEstimator.inferRunningSetDetailed(
             sets = snap.pdpCdb?.sets.orEmpty(),
             scmiPoints = snap.scmiPoints,
             baselinePoints = points,
             setEstimates = estimates,
             cdtStatus = snap.cdtStatus,
-            preferredHintSetIds = listOfNotNull(
-                snap.bootSet.previousTargetIndex,
-                snap.bootSet.firstSdamIndex?.takeIf { it in 1..7 },
-            ),
+            preferredHintSetIds = scmiHints,
         )
-        val updatedBootSet = snap.bootSet.copy(scmiInferredIndex = scmiInferred)
+        val updatedBootSet = snap.bootSet.copy(
+            scmiInferredIndex = scmiInference.setId,
+            scmiInferenceSummary = scmiInference.summary,
+        )
         val activeSet = updatedBootSet.runningIndex?.let { id -> snap.pdpCdb?.sets?.firstOrNull { it.setId == id } }
         val updated = snap.copy(
             bootSet = updatedBootSet,
@@ -393,7 +397,7 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
         }
     }
 
-    fun updateAutoRestore(enabled: Boolean, targetSet: Int?) {
+    fun updateAutoRestore(enabled: Boolean, targetSet: Int?, allowCdtKey7: Boolean = false) {
         val current = _state.value
         val snap = current.snapshot ?: return
         if (!current.controlsEnabled) return
@@ -402,10 +406,11 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
             ?: snap.sdamCpussIndex?.takeIf { it in 2..7 }
             ?: snap.bootCpussIndex?.takeIf { it in 2..7 }
             ?: 2
+        val effectiveAllowCdt = enabled && allowCdtKey7
         _state.update { it.copy(busyAction = if (enabled) "正在开启开机自动写入…" else "正在关闭开机自动写入…") }
         viewModelScope.launch {
             attempt {
-                backend.setAutoRestore(enabled, resolvedTarget, snap.bootId, snap.pdpCdbSha256)
+                backend.setAutoRestore(enabled, resolvedTarget, snap.bootId, snap.pdpCdbSha256, effectiveAllowCdt)
             }.onSuccess { cfg ->
                 AutoRestoreReceiver.setLocalEnabled(getApplication(), cfg.enabled)
                 _state.update { st ->
@@ -414,10 +419,10 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
                     st.copy(
                         busyAction = null,
                         autoRestore = updatedSnapshot,
-                        snackbarMessage = if (cfg.enabled) {
-                            "已开启开机自动写入：每次开机写入 Set ${cfg.targetSet}"
-                        } else {
-                            "已关闭开机自动写入"
+                        snackbarMessage = when {
+                            cfg.enabled && cfg.allowCdtKey7 -> "已高风险开启开机自动写入（含 CDT Key 7）：每次开机写入 Set ${cfg.targetSet}"
+                            cfg.enabled -> "已开启开机自动写入：每次开机写入 Set ${cfg.targetSet}"
+                            else -> "已关闭开机自动写入"
                         },
                     )
                 }
@@ -497,7 +502,13 @@ internal class VoltSetViewModel(application: Application) : AndroidViewModel(app
                         arCfg.pdpCdbSha256 == snap.pdpCdbSha256
                     ) {
                         attempt {
-                            backend.setAutoRestore(true, result.sdamCpussIndex, snap.bootId, snap.pdpCdbSha256)
+                            backend.setAutoRestore(
+                                true,
+                                result.sdamCpussIndex,
+                                snap.bootId,
+                                snap.pdpCdbSha256,
+                                arCfg.allowCdtKey7,
+                            )
                         }.onSuccess { nextCfg ->
                             AutoRestoreReceiver.setLocalEnabled(getApplication(), nextCfg.enabled)
                             updatedAutoRestore = arSnap.copy(config = nextCfg)

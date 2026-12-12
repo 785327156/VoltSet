@@ -210,6 +210,63 @@ test('an abnormal boot pauses auto-restore across later normal boots', (t) => {
   assert.equal(f.status().bootId, BOOT);
 });
 
+test('restore_on_boot pauses on pstore crash keywords, ignores benign pstore logs, and gates allow_cdt opt-in', (t) => {
+  const f = fixture(t);
+  const readByte = mockSdam(f);
+  const hash = f.fingerprint();
+  const cdt = Buffer.alloc(1024);
+  cdt.write('CDT');
+  cdt.writeUInt16LE(18, 14);
+  cdt.writeUInt16LE(12, 16);
+  cdt[18] = 6; cdt[27] = 1; cdt[28] = 7; cdt[29] = 0; // CDT off
+  f.write(CDT, cdt);
+
+  // Benign console-ramoops without panic/watchdog keywords must NOT pause auto-restore.
+  f.write('/sys/fs/pstore/console-ramoops-0', 'Linux version 6.12.0\nnormal shutdown log\n');
+  f.write(CONF, `enabled=1\ntarget_set=6\npdp_cdb_sha256=${hash}\n`);
+  const benignRun = f.boot(['--dry-run']);
+  assert.equal(benignRun.status, 0, benignRun.stderr);
+  assert.match(benignRun.stdout, /action=dry_run_would_write/);
+
+  // Real Kernel panic keyword in pstore must trigger skipped_pstore and pause config.
+  f.write('/sys/fs/pstore/console-ramoops-0', 'boot log\nKernel panic - not syncing: Fatal exception\n');
+  const panicRun = f.boot([]);
+  assert.equal(panicRun.status, 0, panicRun.stderr);
+  assert.equal(f.status().action, 'skipped_pstore');
+  assert.equal(fs.readFileSync(f.at(CONF), 'utf8'), 'enabled=0\ntarget_set=6\n');
+
+  // Remove pstore crash log, enable CDT Key 7: blocked by default, allowed with explicit allow_cdt.
+  fs.unlinkSync(f.at('/sys/fs/pstore/console-ramoops-0'));
+  cdt[29] = 1;
+  f.write(CDT, cdt);
+  const blockedEnable = f.backend('set_auto_restore', '1', '6', BOOT, hash);
+  assert.notEqual(blockedEnable.status, 0);
+
+  const allowEnable = f.backend('set_auto_restore', '1', '6', BOOT, hash, 'allow_cdt');
+  assert.equal(allowEnable.status, 0, allowEnable.stderr);
+  assert.match(fs.readFileSync(f.at(CONF), 'utf8'), /^allow_cdt_key7=1$/m);
+
+  f.write('/proc/sys/kernel/random/boot_id', '00000000-0000-0000-0000-000000000003\n');
+  const allowBoot = f.boot([]);
+  assert.equal(allowBoot.status, 0, allowBoot.stderr);
+  assert.equal(f.status().action, 'written');
+  assert.equal(readByte(), 0xe9);
+  assert.match(f.status().detail, /忽略 CDT Key 7/);
+
+  // save_baseline MUST remain strictly blocked when CDT Key 7 is active.
+  f.write(DATA + '/session/boot', '00000000-0000-0000-0000-000000000003\n');
+  f.write(DATA + '/session/boot-cpuss-idx', '1\n');
+  assert.notEqual(f.backend('save_baseline', '00000000-0000-0000-0000-000000000003').status, 0);
+
+  // Corrupt CDT MUST remain strictly blocked even if allow_cdt was passed.
+  cdt[0] = 0;
+  f.write(CDT, cdt);
+  assert.notEqual(f.backend('set_auto_restore', '1', '6', '00000000-0000-0000-0000-000000000003', hash, 'allow_cdt').status, 0);
+  f.write('/proc/sys/kernel/random/boot_id', '00000000-0000-0000-0000-000000000004\n');
+  assert.equal(f.boot([]).status, 0);
+  assert.equal(f.status().action, 'skipped_cdt');
+});
+
 test('the shared debugfs fallback cannot mount before locking and is cleaned on error', (t) => {
   const f = fixture(t);
   f.stub('flock', 'exit 1');
@@ -617,6 +674,21 @@ test('save_baseline rejects active CDT Key 7 and status survives malformed energ
   assert.equal(st.status, 0, st.stderr);
   assert.match(st.stdout, /^REG_7151=e9$/m);
   assert.match(st.stdout, /^SCMI_SOURCE=energy_model$/m);
+
+  // save_baseline accepts boot-cpuss-idx=0 when previous-target-idx=1, and rejects when absent or != 1.
+  f.write(DATA + '/session/boot-cpuss-idx', '0\n');
+  f.write(DATA + '/session/previous-target-idx', '1\n');
+  const okZeroAfterSet1 = f.backend('save_baseline', BOOT);
+  assert.equal(okZeroAfterSet1.status, 0, okZeroAfterSet1.stderr);
+  assert.match(okZeroAfterSet1.stdout, /^BASELINE_SOURCE=voltset$/m);
+
+  f.write(DATA + '/session/previous-target-idx', '6\n');
+  const blockedZeroAfterSet6 = f.backend('save_baseline', BOOT);
+  assert.notEqual(blockedZeroAfterSet6.status, 0);
+
+  fs.rmSync(f.root + DATA + '/session/previous-target-idx', { force: true });
+  const blockedZeroNoPrev = f.backend('save_baseline', BOOT);
+  assert.notEqual(blockedZeroNoPrev.status, 0);
 });
 
 test('WebUI Sets tab shows mismatch/lock/unavailable banners, index 0 label, and guards stale reboot confirmations', async (t) => {

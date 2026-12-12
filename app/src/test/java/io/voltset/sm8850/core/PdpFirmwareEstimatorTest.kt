@@ -364,6 +364,92 @@ class PdpFirmwareEstimatorTest {
 
         // Live matches baseline -> Set 1.
         assertEquals(1, VoltageSetEstimator.inferRunningSetFromScmi(sets, base, base, emptyMap(), stockCdt))
+
+        // Uniform -4 mV CPRH cold-boot drift on both clusters for Set 6 (fails Pass 1 meanErr <= 3.0, resolved by Pass 2).
+        val set6UniformMinus4 = base.map { it.copy(voltageMv = it.voltageMv - 24) }
+        assertEquals(6, VoltageSetEstimator.inferRunningSetFromScmi(sets, set6UniformMinus4, base, emptyMap(), stockCdt))
+
+        // Opposite per-cluster ±4 mV CPRH drift (+4 on clus0, -4 on clus1) for Set 6 -> resolved by Pass 2.
+        val set6OppositeDrift = base.map { p ->
+            val drift = if (p.domain == 0) 4 else -4
+            p.copy(voltageMv = p.voltageMv - 20 + drift)
+        }
+        assertEquals(6, VoltageSetEstimator.inferRunningSetFromScmi(sets, set6OppositeDrift, base, emptyMap(), stockCdt))
+
+        // Set 1 with uniform +4 mV CPRH drift -> resolved to Set 1 by Pass 2.
+        val set1Plus4 = base.map { it.copy(voltageMv = it.voltageMv + 4) }
+        assertEquals(1, VoltageSetEstimator.inferRunningSetFromScmi(sets, set1Plus4, base, emptyMap(), stockCdt))
+
+        // Single-cluster -4 mV drift (7 clus0 bins at -24 mV, 3 clus1 bins at -20 mV -> Pass 1 meanErr=2.8 > 2.5 with limits)
+        // with hardware limits enabled -> resolved by Pass 2.
+        val wideLimits = PdpHardwareLimits(
+            totalDcvsTablesFound = 1,
+            clus0 = ClusterHardwareLimits(0, true, base.filter { it.domain == 0 }.associate { it.freqKhz to FreqVoltageLimit(it.freqKhz, 400, 900, 0, 400, 900) }),
+            clus1 = ClusterHardwareLimits(1, true, base.filter { it.domain == 1 }.associate { it.freqKhz to FreqVoltageLimit(it.freqKhz, 400, 900, 0, 400, 900) }),
+        )
+        val wideEstimates = VoltageSetEstimator.estimateAll(sets, base, wideLimits)
+        val unbalancedBase = (0 until 10).map { i ->
+            val dom = if (i < 7) 0 else 1
+            scmiPoint(domain = dom, levelIndex = i, freqKhz = 384_000L + i * 200_000L, coeff = 100L, voltageMv = 600 + i * 20)
+        }
+        val unbalancedLimits = PdpHardwareLimits(
+            totalDcvsTablesFound = 1,
+            clus0 = ClusterHardwareLimits(0, true, unbalancedBase.filter { it.domain == 0 }.associate { it.freqKhz to FreqVoltageLimit(it.freqKhz, 400, 900, 0, 400, 900) }),
+            clus1 = ClusterHardwareLimits(1, true, unbalancedBase.filter { it.domain == 1 }.associate { it.freqKhz to FreqVoltageLimit(it.freqKhz, 400, 900, 0, 400, 900) }),
+        )
+        val unbalancedEst = VoltageSetEstimator.estimateAll(sets, unbalancedBase, unbalancedLimits)
+        val singleClusterDrift = unbalancedBase.map { p ->
+            val drift = if (p.domain == 0) -4 else 0
+            p.copy(voltageMv = p.voltageMv - 20 + drift)
+        }
+        assertEquals(
+            6,
+            VoltageSetEstimator.inferRunningSetFromScmi(sets, singleClusterDrift, unbalancedBase, unbalancedEst, stockCdt),
+        )
+
+        // Ambiguous midpoint (-16 mV is exactly -4 from Set 2 and +4 from Set 6) -> null without hint, resolved with hint.
+        val distinctSets = listOf(makeSet(1, 0, 0), makeSet(2, -12, -6), makeSet(6, -20, -10))
+        val distinctEst = VoltageSetEstimator.estimateAll(distinctSets, base, wideLimits)
+        val midpointLive = base.map { it.copy(voltageMv = it.voltageMv - 16) }
+        assertNull(VoltageSetEstimator.inferRunningSetFromScmi(distinctSets, midpointLive, base, distinctEst, stockCdt))
+        assertEquals(2, VoltageSetEstimator.inferRunningSetFromScmi(distinctSets, midpointLive, base, distinctEst, stockCdt, listOf(2)))
+        assertEquals(6, VoltageSetEstimator.inferRunningSetFromScmi(distinctSets, midpointLive, base, distinctEst, stockCdt, listOf(6)))
+
+        // Unaligned/too-large shift (-10 mV from Set 1, not achievable within ±4 mV) must be rejected.
+        val unalignedShift = base.map { it.copy(voltageMv = it.voltageMv - 30) }
+        assertNull(VoltageSetEstimator.inferRunningSetFromScmi(distinctSets, unalignedShift, base, distinctEst, stockCdt))
+
+        // CDT Key 7 must still block Pass 2 inference.
+        assertNull(VoltageSetEstimator.inferRunningSetFromScmi(sets, set6UniformMinus4, base, emptyMap(), sltCdt))
+
+        // Duplicate Set 1-equivalent no-op tie is broken cleanly when firstSdamIndex=0 is mapped to hint=1.
+        val noOpTieSets = listOf(makeSet(1, 0, 0), makeSet(2, 0, -4), makeSet(6, -20, -10))
+        assertEquals(1, VoltageSetEstimator.inferRunningSetFromScmi(noOpTieSets, set1Plus4, base, emptyMap(), stockCdt, listOf(1)))
+
+        // Detailed inference summaries across Pass 1, Pass 2 drift, unresolved tie, error-exceeded, missing baseline, and CDT block.
+        val pass1Det = VoltageSetEstimator.inferRunningSetDetailed(distinctSets, distinctSets.let { base }, base, distinctEst, stockCdt)
+        assertEquals(1, pass1Det.setId)
+        assertTrue(pass1Det.summary.startsWith("Pass1("))
+
+        val pass2Det = VoltageSetEstimator.inferRunningSetDetailed(sets, set6UniformMinus4, base, emptyMap(), stockCdt)
+        assertEquals(6, pass2Det.setId)
+        assertTrue(pass2Det.summary.contains("Pass2漂移-4/-4mV"))
+
+        val tieDet = VoltageSetEstimator.inferRunningSetDetailed(distinctSets, midpointLive, base, distinctEst, stockCdt)
+        assertNull(tieDet.setId)
+        assertTrue(tieDet.summary.contains("Pass2平票") && tieDet.summary.contains("2/6"))
+
+        val errDet = VoltageSetEstimator.inferRunningSetDetailed(distinctSets, unalignedShift, base, distinctEst, stockCdt)
+        assertNull(errDet.setId)
+        assertTrue(errDet.summary.startsWith("误差超限("))
+
+        val noBaseDet = VoltageSetEstimator.inferRunningSetDetailed(sets, base, emptyList(), emptyMap(), stockCdt)
+        assertNull(noBaseDet.setId)
+        assertEquals("无原厂基线", noBaseDet.summary)
+
+        val cdtDet = VoltageSetEstimator.inferRunningSetDetailed(sets, set6UniformMinus4, base, emptyMap(), sltCdt)
+        assertNull(cdtDet.setId)
+        assertTrue(cdtDet.summary.contains("CDT Key 7"))
     }
 
     private fun scmiPoint(domain: Int, levelIndex: Int, freqKhz: Long, coeff: Long, voltageMv: Int): ScmiPoint {

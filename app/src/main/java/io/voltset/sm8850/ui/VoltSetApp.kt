@@ -63,7 +63,7 @@ internal fun VoltSetApp(
     onConfirmReboot: () -> Unit,
     onDismissRebootConfirm: () -> Unit,
     onCaptureBaseline: () -> Unit,
-    onUpdateAutoRestore: (Boolean, Int?) -> Unit,
+    onUpdateAutoRestore: (Boolean, Int?, Boolean) -> Unit,
     onToggleQptMonitor: () -> Unit,
     onResetQptSession: () -> Unit,
     onSavePowerRecord: () -> Unit,

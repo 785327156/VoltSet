@@ -102,7 +102,9 @@ data class DeviceSnapshot(
 
     /** Safe conditions under which live SCMI snapshot represents true unmodified stock mV. */
     val canSaveStockBaseline: Boolean
-        get() = bootCpussIndex == 1 && bootSet.firstSdamIndex == 1 && !bootSet.rebootReadbackMismatch &&
+        get() = bootCpussIndex == 1 &&
+            (bootSet.firstSdamIndex == 1 || bootSet.stockResetToZeroAfterSet1) &&
+            !bootSet.rebootReadbackMismatch &&
             !cdtStatus.key7Enabled &&
             (cdtStatus.state == CdtState.EMPTY || cdtStatus.state == CdtState.STOCK) &&
             (pdpCdb?.overrideSetId == null || pdpCdb.overrideSetId == 0 || pdpCdb.overrideSetId == 1) &&

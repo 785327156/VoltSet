@@ -24,3 +24,6 @@ done
 
 sleep 25
 /system/bin/timeout -k 2s 45s /system/bin/sh "$SH" "$BUNDLE" auto_restore --recheck || true
+
+sleep 65
+/system/bin/timeout -k 2s 45s /system/bin/sh "$SH" "$BUNDLE" auto_restore --recheck || true

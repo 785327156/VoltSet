@@ -139,6 +139,22 @@ test('SCMI quality solver and BootSetStatus match Kotlin semantics', () => {
   assert.equal(unapplied.inferredFromScmi, false);
   assert.equal(unapplied.sdamUnappliedByFirmware, true);
   assert.equal(unapplied.runningIndex, 6);
+
+  // Explicit Set 1 restore followed by firmware SDAM reset to 0 resolves cleanly as Set 1.
+  const afterSet1 = C.computeBootSetStatus({
+    firstSdamIndex: 0,
+    previousTargetIndex: 1,
+    stagedThisBootIndex: null,
+    firmwareIndex: null,
+  });
+  assert.equal(afterSet1.stockResetToZeroAfterSet1, true);
+  assert.equal(afterSet1.rebootReadbackMismatch, false);
+  assert.equal(afterSet1.inferredFromScmi, false);
+  assert.equal(afterSet1.runningIndex, 1);
+  assert.equal(afterSet1.pendingIndex(0), null);
+  assert.equal(afterSet1.pendingIndex(6), 6);
+  assert.equal(C.computeBootSetStatus({ firstSdamIndex: 0, previousTargetIndex: null }).runningIndex, null);
+  assert.equal(C.computeBootSetStatus({ firstSdamIndex: 0, previousTargetIndex: 6 }).rebootReadbackMismatch, true);
 });
 
 test('inferRunningSetFromScmi matches golden & fallback profiles, breaks ties by hint, and blocks on CDT Key 7', async () => {
@@ -186,6 +202,89 @@ test('inferRunningSetFromScmi matches golden & fallback profiles, breaks ties by
   assert.equal(C.inferRunningSetFromScmi(snap.pdpCdb.sets, liveSet6, snap.baselinePoints, snap.setEstimates, sltCdt), null);
   assert.equal(C.inferRunningSetFromScmi(snap.pdpCdb.sets, liveSet6, snap.baselinePoints, snap.setEstimates, corruptCdt), null);
 
+  // Pass 2 CPRH cold-boot ±4 mV per-cluster drift compensation & safety boundaries.
+  const set6UniformMinus4 = snap.baselinePoints.map((p) => ({
+    ...p,
+    voltageMv: (p.domain === 0 ? snap.setEstimates[6].clus0.bins : snap.setEstimates[6].clus1.bins)
+      .find((b) => b.freqKhz === p.freqKhz).estimatedMv - 4,
+  }));
+  assert.equal(
+    C.inferRunningSetFromScmi(snap.pdpCdb.sets, set6UniformMinus4, snap.baselinePoints, snap.setEstimates, stockCdt),
+    6
+  );
+
+  const set6OppositeDrift = snap.baselinePoints.map((p) => {
+    const bins = p.domain === 0 ? snap.setEstimates[6].clus0.bins : snap.setEstimates[6].clus1.bins;
+    const est = bins.find((b) => b.freqKhz === p.freqKhz).estimatedMv;
+    return { ...p, voltageMv: est + (p.domain === 0 ? 4 : -4) };
+  });
+  assert.equal(
+    C.inferRunningSetFromScmi(snap.pdpCdb.sets, set6OppositeDrift, snap.baselinePoints, snap.setEstimates, stockCdt),
+    6
+  );
+  const detPass2 = C.inferRunningSetDetailed(
+    snap.pdpCdb.sets,
+    set6OppositeDrift,
+    snap.baselinePoints,
+    snap.setEstimates,
+    stockCdt
+  );
+  assert.equal(detPass2.setId, 6);
+  assert.match(detPass2.summary, /^Pass2漂移\+4\/-4mV\(err=/);
+
+  const detSlt = C.inferRunningSetDetailed(snap.pdpCdb.sets, liveSet6, snap.baselinePoints, snap.setEstimates, sltCdt);
+  assert.equal(detSlt.setId, null);
+  assert.match(detSlt.summary, /CDT Key 7/);
+
+  const detNoBase = C.inferRunningSetDetailed(snap.pdpCdb.sets, liveSet6, [], snap.setEstimates, stockCdt);
+  assert.equal(detNoBase.setId, null);
+  assert.equal(detNoBase.summary, '无原厂基线');
+
+  // Synthetic midpoint (-16 mV between Set 2=-12 and Set 6=-20) stays ambiguous without hint and resolves with hint.
+  const synthBase = Array.from({ length: 10 }, (_, i) => ({
+    domain: i < 5 ? 0 : 1,
+    levelIndex: i % 5,
+    freqKhz: 384000 + i * 200000,
+    powerUw: 10000,
+    voltageMv: 600 + i * 20,
+    exactFormulaMatch: true,
+  }));
+  const makeSynthSet = (setId, cx) => ({
+    setId,
+    clus0: { isNoOp: cx === 0, predictedCxOffsetForBin: () => cx },
+    clus1: { isNoOp: cx === 0, predictedCxOffsetForBin: () => cx },
+  });
+  const synthSets = [makeSynthSet(1, 0), makeSynthSet(2, -12), makeSynthSet(6, -20)];
+  const synthLimits = (dom) => ({
+    domain: dom,
+    limitsByFreqKhz: new Map(
+      synthBase.filter((p) => p.domain === dom).map((p) => [p.freqKhz, { freqKhz: p.freqKhz, cxFloorMv: 400, cxCeilMv: 900 }])
+    ),
+  });
+  const makeSynthEst = (setId, cx) => ({
+    setId,
+    clus0: { bins: synthBase.filter((p) => p.domain === 0).map((p) => ({ freqKhz: p.freqKhz, estimatedMv: p.voltageMv + cx })) },
+    clus1: { bins: synthBase.filter((p) => p.domain === 1).map((p) => ({ freqKhz: p.freqKhz, estimatedMv: p.voltageMv + cx })) },
+  });
+  const synthEst = { 1: makeSynthEst(1, 0), 2: makeSynthEst(2, -12), 6: makeSynthEst(6, -20) };
+  const midpointLive = synthBase.map((p) => ({ ...p, voltageMv: p.voltageMv - 16 }));
+  assert.equal(C.inferRunningSetFromScmi(synthSets, midpointLive, synthBase, synthEst, stockCdt), null);
+  assert.equal(C.inferRunningSetFromScmi(synthSets, midpointLive, synthBase, synthEst, stockCdt, [2]), 2);
+  assert.equal(C.inferRunningSetFromScmi(synthSets, midpointLive, synthBase, synthEst, stockCdt, [6]), 6);
+  const unaligned = synthBase.map((p) => ({ ...p, voltageMv: p.voltageMv - 30 }));
+  assert.equal(C.inferRunningSetFromScmi(synthSets, unaligned, synthBase, synthEst, stockCdt), null);
+  assert.equal(C.inferRunningSetFromScmi(snap.pdpCdb.sets, set6UniformMinus4, snap.baselinePoints, snap.setEstimates, sltCdt), null);
+  assert.ok(synthLimits(0).limitsByFreqKhz.size === 5);
+
+  // canSaveStockBaseline allows boot-time SDAM=0 after explicit Set 1 restore while keeping all other guards.
+  const canSaveAfterSet1 = C.enrichSnapshotHelpers({
+    ...snap,
+    sdamCpussIndex: 0,
+    bootSet: C.computeBootSetStatus({ firstSdamIndex: 0, previousTargetIndex: 1, stagedThisBootIndex: null, firmwareIndex: null }),
+  });
+  assert.equal(canSaveAfterSet1.canSaveStockBaseline, true);
+  assert.equal(canSaveAfterSet1.bootCpussIndex, 1);
+
   // reg7151 check accepts cleared bytes 0x00 (0/0) and 0x09 (0/1), and report notes SCMI verification.
   for (const [hex, cpu, glob] of [['00', 0, 0], ['09', 0, 1], ['88', 0, 0], ['89', 0, 1]]) {
     const compat = C.evaluateCompatibility({
@@ -202,11 +301,18 @@ test('inferRunningSetFromScmi matches golden & fallback profiles, breaks ties by
   const scmiSnap = C.enrichSnapshotHelpers({
     ...snap,
     sdamCpussIndex: 1,
-    bootSet: C.computeBootSetStatus({ firstSdamIndex: 1, previousTargetIndex: 6, stagedThisBootIndex: null, firmwareIndex: null, scmiInferredIndex: 6 }),
+    bootSet: C.computeBootSetStatus({
+      firstSdamIndex: 1,
+      previousTargetIndex: 6,
+      stagedThisBootIndex: null,
+      firmwareIndex: null,
+      scmiInferredIndex: 6,
+      scmiInferenceSummary: 'Pass1(err=0.2mV)',
+    }),
   });
-  const report = C.formatTextReport(scmiSnap, 'v0.6.2');
+  const report = C.formatTextReport(scmiSnap, 'v0.6.4');
   assert.match(report, /开机档推定=6\(SCMI实测\)/);
-  assert.match(report, /SCMI核对=6/);
+  assert.match(report, /SCMI核对=6\(Pass1\(err=0\.2mV\)\)/);
 });
 
 test('SCMI comparison uses the level index as well as the frequency', () => {
@@ -224,10 +330,13 @@ test('Auto-restore reads fingerprinted configurations and retains the target of 
   const cfgText = 'enabled=1\ntarget_set=6\n';
   const hash = 'ab'.repeat(32);
   assert.deepEqual(C.parseAutoRestoreConfig(cfgText + `pdp_cdb_sha256=${hash}\n`), {
-    enabled: true, targetSet: 6, pdpCdbSha256: hash,
+    enabled: true, targetSet: 6, pdpCdbSha256: hash, allowCdtKey7: false,
   });
-  assert.deepEqual(C.parseAutoRestoreConfig(cfgText), { enabled: true, targetSet: 6, pdpCdbSha256: null });
-  assert.deepEqual(C.parseAutoRestoreConfig(''), { enabled: false, targetSet: null, pdpCdbSha256: null });
+  assert.deepEqual(C.parseAutoRestoreConfig(cfgText + `pdp_cdb_sha256=${hash}\nallow_cdt_key7=1\n`), {
+    enabled: true, targetSet: 6, pdpCdbSha256: hash, allowCdtKey7: true,
+  });
+  assert.deepEqual(C.parseAutoRestoreConfig(cfgText), { enabled: true, targetSet: 6, pdpCdbSha256: null, allowCdtKey7: false });
+  assert.deepEqual(C.parseAutoRestoreConfig(''), { enabled: false, targetSet: null, pdpCdbSha256: null, allowCdtKey7: false });
 
   const st = C.parseAutoRestoreStatus(
     [

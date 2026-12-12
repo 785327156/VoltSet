@@ -840,20 +840,29 @@
   }
 
   function inferRunningSetFromScmi(sets, scmiPoints, baselinePoints, setEstimates, cdtStatus, preferredHintSetIds = []) {
-    if (!cdtStatus || cdtStatus.key7Enabled || (cdtStatus.state !== 'EMPTY' && cdtStatus.state !== 'STOCK')) {
-      return null;
+    return inferRunningSetDetailed(sets, scmiPoints, baselinePoints, setEstimates, cdtStatus, preferredHintSetIds).setId;
+  }
+
+  function inferRunningSetDetailed(sets, scmiPoints, baselinePoints, setEstimates, cdtStatus, preferredHintSetIds = []) {
+    if (!cdtStatus) return { setId: null, summary: '已跳过(CDT 状态未确认)' };
+    if (cdtStatus.key7Enabled) return { setId: null, summary: '已跳过(CDT Key 7 已开启)' };
+    if (cdtStatus.state !== 'EMPTY' && cdtStatus.state !== 'STOCK') {
+      return { setId: null, summary: '已跳过(CDT 状态未确认)' };
     }
-    if (!sets || !sets.length || !scmiPoints || !scmiPoints.length || !baselinePoints || !baselinePoints.length) {
-      return null;
-    }
+    if (!baselinePoints || !baselinePoints.length) return { setId: null, summary: '无原厂基线' };
+    if (!scmiPoints || !scmiPoints.length) return { setId: null, summary: '无 SCMI 数据' };
+    if (!sets || !sets.length) return { setId: null, summary: '无 pdp_cdb 档位表' };
+
     const baseByKey = new Map();
     for (const p of baselinePoints) {
       if (p.exactFormulaMatch) baseByKey.set(`${p.domain}:${p.freqKhz}`, p);
     }
     const comparableLive = scmiPoints.filter((p) => p.exactFormulaMatch && baseByKey.has(`${p.domain}:${p.freqKhz}`));
-    if (comparableLive.length < 8) return null;
+    if (comparableLive.length < 8) {
+      return { setId: null, summary: `可比频点不足(${comparableLive.length}<8)` };
+    }
 
-    const accepted = [];
+    const prepared = [];
     for (const profile of sets) {
       if (!Number.isInteger(profile.setId) || profile.setId < 1 || profile.setId > 7) continue;
       const est = setEstimates ? setEstimates[profile.setId] : null;
@@ -864,11 +873,7 @@
       }
       const useLimits = estByKey.size > 0 && comparableLive.every((p) => estByKey.has(`${p.domain}:${p.freqKhz}`));
 
-      let absSum = 0;
-      let maxErr = 0;
-      let maxBelow = 0;
-      let within4 = 0;
-      let count = 0;
+      const residuals = [];
       for (const point of comparableLive) {
         const key = `${point.domain}:${point.freqKhz}`;
         let pred;
@@ -882,39 +887,155 @@
           const rem = raw & 3;
           pred = rem !== 0 ? raw + 4 - rem : raw;
         }
-        const err = Math.abs(point.voltageMv - pred);
-        const below = pred - point.voltageMv;
+        residuals.push({ domain: point.domain, residualMv: point.voltageMv - pred });
+      }
+      if (residuals.length >= 8) {
+        prepared.push({ profile, useLimits, residuals });
+      }
+    }
+    if (!prepared.length) return { setId: null, summary: '无可比档位' };
+
+    function fmtErr(v) {
+      return v.toFixed(1);
+    }
+
+    function resolveContenders(accepted, pass2) {
+      if (!accepted.length) return null;
+      accepted.sort((a, b) => a.meanErr - b.meanErr || a.driftPenalty - b.driftPenalty || a.maxErr - b.maxErr || a.setId - b.setId);
+      const best = accepted[0];
+      const contenders = accepted.filter((c) => c.meanErr <= best.meanErr + 0.5);
+      const errStr = fmtErr(best.meanErr);
+      const prefix = pass2 ? `Pass2漂移${best.driftLabel}` : 'Pass1';
+      if (contenders.length === 1) {
+        return { setId: best.setId, summary: `${prefix}(err=${errStr}mV)` };
+      }
+      const ids = contenders.map((c) => c.setId).join('/');
+      for (const hint of preferredHintSetIds || []) {
+        if (contenders.some((c) => c.setId === hint)) {
+          return { setId: hint, summary: `${prefix}提示消歧(候选${ids}, err=${errStr}mV)` };
+        }
+      }
+      if (contenders.every((c) => c.isNoOp) && contenders.some((c) => c.setId === 1)) {
+        return { setId: 1, summary: `${prefix}默认(候选${ids})` };
+      }
+      const tiePrefix = pass2 ? 'Pass2平票' : '平票无法区分';
+      return { setId: null, summary: `${tiePrefix}(候选${ids}, err=${errStr}mV)` };
+    }
+
+    // Pass 1: exact zero-drift match. Return immediately if any Set qualifies.
+    const pass1Accepted = [];
+    let closestUnshifted = null;
+    for (const item of prepared) {
+      let absSum = 0;
+      let maxErr = 0;
+      let maxBelow = 0;
+      let within4 = 0;
+      for (const rp of item.residuals) {
+        const err = Math.abs(rp.residualMv);
+        const below = -rp.residualMv;
         absSum += err;
         if (err > maxErr) maxErr = err;
         if (below > maxBelow) maxBelow = below;
         if (err <= 4) within4++;
-        count++;
       }
-      if (count < 8) continue;
+      const count = item.residuals.length;
       const meanErr = absSum / count;
       const within4Ratio = within4 / count;
-      const ok = useLimits
+      const candFit = { setId: item.profile.setId, meanErr, maxErr };
+      if (
+        !closestUnshifted ||
+        candFit.meanErr < closestUnshifted.meanErr ||
+        (candFit.meanErr === closestUnshifted.meanErr &&
+          (candFit.maxErr < closestUnshifted.maxErr ||
+            (candFit.maxErr === closestUnshifted.maxErr && candFit.setId < closestUnshifted.setId)))
+      ) {
+        closestUnshifted = candFit;
+      }
+      const ok = item.useLimits
         ? meanErr <= 2.5 && within4Ratio >= 0.85 && maxErr <= 8
         : meanErr <= 3.0 && within4Ratio >= 0.8 && maxBelow <= 8;
       if (ok) {
-        accepted.push({
-          setId: profile.setId,
-          isNoOp: Boolean(profile.clus0.isNoOp && profile.clus1.isNoOp),
+        pass1Accepted.push({
+          setId: item.profile.setId,
+          isNoOp: Boolean(item.profile.clus0.isNoOp && item.profile.clus1.isNoOp),
           meanErr,
+          driftPenalty: 0,
           maxErr,
+          driftLabel: '',
         });
       }
     }
-    if (!accepted.length) return null;
-    accepted.sort((a, b) => a.meanErr - b.meanErr || a.maxErr - b.maxErr || a.setId - b.setId);
-    const best = accepted[0];
-    const contenders = accepted.filter((c) => c.meanErr <= best.meanErr + 0.5);
-    if (contenders.length === 1) return best.setId;
-    for (const hint of preferredHintSetIds || []) {
-      if (contenders.some((c) => c.setId === hint)) return hint;
+    const pass1Res = resolveContenders(pass1Accepted, false);
+    if (pass1Res) return pass1Res;
+
+    // Pass 2: bounded single-step (±4 mV) per-cluster CPRH cold-boot drift compensation.
+    const pass2Accepted = [];
+    const driftOptions = [0, -4, 4];
+    for (const item of prepared) {
+      const domains = Array.from(new Set(item.residuals.map((rp) => rp.domain))).sort((a, b) => a - b);
+      const driftByDomain = new Map();
+      let driftPenalty = 0;
+      for (const domain of domains) {
+        let bestDrift = 0;
+        let bestScore = Infinity;
+        for (const d of driftOptions) {
+          let score = 0;
+          for (const rp of item.residuals) {
+            if (rp.domain === domain) score += Math.abs(rp.residualMv - d);
+          }
+          if (score < bestScore || (score === bestScore && Math.abs(d) < Math.abs(bestDrift))) {
+            bestScore = score;
+            bestDrift = d;
+          }
+        }
+        driftByDomain.set(domain, bestDrift);
+        driftPenalty += Math.abs(bestDrift);
+      }
+
+      let absSum = 0;
+      let maxErr = 0;
+      let maxBelow = 0;
+      let within4 = 0;
+      for (const rp of item.residuals) {
+        const drift = driftByDomain.get(rp.domain);
+        const err = Math.abs(rp.residualMv - drift);
+        const below = -rp.residualMv + drift;
+        absSum += err;
+        if (err > maxErr) maxErr = err;
+        if (below > maxBelow) maxBelow = below;
+        if (err <= 4) within4++;
+      }
+      const count = item.residuals.length;
+      const shiftedMeanErr = absSum / count;
+      const shiftedWithin4Ratio = within4 / count;
+      const ok = item.useLimits
+        ? shiftedMeanErr <= 1.5 && shiftedWithin4Ratio >= 0.9 && maxErr <= 4
+        : shiftedMeanErr <= 2.0 && shiftedWithin4Ratio >= 0.85 && maxBelow <= 4;
+      if (ok) {
+        const driftLabel =
+          domains
+            .map((dom) => {
+              const d = driftByDomain.get(dom);
+              return d > 0 ? `+${d}` : String(d);
+            })
+            .join('/') + 'mV';
+        pass2Accepted.push({
+          setId: item.profile.setId,
+          isNoOp: Boolean(item.profile.clus0.isNoOp && item.profile.clus1.isNoOp),
+          meanErr: shiftedMeanErr,
+          driftPenalty,
+          maxErr,
+          driftLabel,
+        });
+      }
     }
-    if (contenders.every((c) => c.isNoOp) && contenders.some((c) => c.setId === 1)) return 1;
-    return null;
+    const pass2Res = resolveContenders(pass2Accepted, true);
+    if (pass2Res) return pass2Res;
+
+    return {
+      setId: null,
+      summary: `误差超限(最接近Set ${closestUnshifted.setId} err=${fmtErr(closestUnshifted.meanErr)}mV max=${closestUnshifted.maxErr}mV)`,
+    };
   }
 
   // ---- BootSetStatus ----
@@ -924,12 +1045,23 @@
     stagedThisBootIndex = null,
     firmwareIndex = null,
     scmiInferredIndex = null,
+    scmiInferenceSummary = null,
   }) {
+    const stockResetToZeroAfterSet1 = previousTargetIndex === 1 && firstSdamIndex === 0;
     const rebootReadbackMismatch =
-      previousTargetIndex !== null && firstSdamIndex !== null && previousTargetIndex !== firstSdamIndex;
-    const sdamConfirmed = firstSdamIndex !== null && firstSdamIndex >= 1 && firstSdamIndex <= 7 && !rebootReadbackMismatch;
+      previousTargetIndex !== null &&
+      firstSdamIndex !== null &&
+      previousTargetIndex !== firstSdamIndex &&
+      !stockResetToZeroAfterSet1;
+    const sdamConfirmedIndex = rebootReadbackMismatch
+      ? null
+      : firstSdamIndex !== null && firstSdamIndex >= 1 && firstSdamIndex <= 7
+      ? firstSdamIndex
+      : stockResetToZeroAfterSet1
+      ? 1
+      : null;
     const inferredFromScmi =
-      firmwareIndex === null && !sdamConfirmed && scmiInferredIndex !== null && scmiInferredIndex >= 1 && scmiInferredIndex <= 7;
+      firmwareIndex === null && sdamConfirmedIndex === null && scmiInferredIndex !== null && scmiInferredIndex >= 1 && scmiInferredIndex <= 7;
     const sdamUnappliedByFirmware =
       firmwareIndex === null &&
       firstSdamIndex !== null &&
@@ -940,8 +1072,8 @@
     const runningIndex =
       firmwareIndex !== null
         ? firmwareIndex
-        : sdamConfirmed
-        ? firstSdamIndex
+        : sdamConfirmedIndex !== null
+        ? sdamConfirmedIndex
         : scmiInferredIndex !== null && scmiInferredIndex >= 1 && scmiInferredIndex <= 7
         ? scmiInferredIndex
         : null;
@@ -967,6 +1099,8 @@
       stagedThisBootIndex,
       firmwareIndex,
       scmiInferredIndex,
+      scmiInferenceSummary,
+      stockResetToZeroAfterSet1,
       rebootReadbackMismatch,
       inferredFromScmi,
       sdamUnappliedByFirmware,
@@ -1844,10 +1978,11 @@
     lines.push(`内核: ${snapshot.kernelRelease} | 页大小: ${snapshot.pageSizeBytes ?? 'unknown'} B`);
     lines.push(`debugfs: ${snapshot.debugfsPath || 'none'}${snapshot.debugfsPrivateNs ? ' (private-ns)' : ''}`);
     lines.push(`SDAM: ${snapshot.sdamCpussIndex ?? '?'}/${snapshot.sdamGlobalIndex ?? '?'} 0x7151=${snapshot.reg7151Hex || '--'}`);
+    const scmiSummarySuffix = snapshot.bootSet.scmiInferenceSummary ? `(${snapshot.bootSet.scmiInferenceSummary})` : '';
     lines.push(
       `开机档推定=${snapshot.bootSet.runningIndex ?? '?'}${snapshot.bootSet.inferredFromScmi ? '(SCMI实测)' : ''} 固件锁档=${snapshot.bootSet.firmwareIndex ?? '—'} ` +
         `本次首次读回=${snapshot.bootSet.firstSdamIndex ?? '?'} 上次启动写入=${snapshot.bootSet.previousTargetIndex ?? '—'} ` +
-        `SCMI核对=${snapshot.bootSet.scmiInferredIndex ?? '—'} 当前待重启=${snapshot.pendingSetIndex ?? '—'}`
+        `SCMI核对=${snapshot.bootSet.scmiInferredIndex ?? '—'}${scmiSummarySuffix} 当前待重启=${snapshot.pendingSetIndex ?? '—'}`
     );
     lines.push('');
     lines.push('[分项检测结果]');
@@ -2058,10 +2193,9 @@
     }
 
     const setEstimates = estimateAllSets(pdpCdb ? pdpCdb.sets : [], baselinePoints, pdpHardwareLimits);
-    const scmiHints = [previousTargetIndex, firstSdamIndex >= 1 && firstSdamIndex <= 7 ? firstSdamIndex : null].filter(
-      (x) => x !== null
-    );
-    const scmiInferredIndex = inferRunningSetFromScmi(
+    const firstSdamHint = firstSdamIndex === 0 ? 1 : firstSdamIndex >= 1 && firstSdamIndex <= 7 ? firstSdamIndex : null;
+    const scmiHints = Array.from(new Set([previousTargetIndex, firstSdamHint].filter((x) => x !== null)));
+    const scmiInference = inferRunningSetDetailed(
       pdpCdb ? pdpCdb.sets : [],
       scmiPoints,
       baselinePoints,
@@ -2074,7 +2208,8 @@
       previousTargetIndex,
       stagedThisBootIndex,
       firmwareIndex,
-      scmiInferredIndex,
+      scmiInferredIndex: scmiInference.setId,
+      scmiInferenceSummary: scmiInference.summary,
     });
     const activeBootSet =
       bootSet.runningIndex !== null && pdpCdb
@@ -2175,7 +2310,7 @@
     const overrideLockedByFirmware = Boolean(pdpCdb && pdpCdb.overrideSetId !== null && pdpCdb.overrideSetId !== 0);
     const canSaveStockBaseline =
       snapshot.bootCpussIndex === 1 &&
-      snapshot.bootSet.firstSdamIndex === 1 &&
+      (snapshot.bootSet.firstSdamIndex === 1 || snapshot.bootSet.stockResetToZeroAfterSet1) &&
       !snapshot.bootSet.rebootReadbackMismatch &&
       !snapshot.cdtStatus.key7Enabled &&
       (snapshot.cdtStatus.state === 'EMPTY' || snapshot.cdtStatus.state === 'STOCK') &&
@@ -2231,10 +2366,12 @@
   function parseAutoRestoreConfig(raw) {
     const { values } = parseBackendOutput(raw);
     const targetSet = /^[2-7]$/.test(values.target_set || '') ? Number(values.target_set) : null;
+    const enabled = values.enabled === '1' && targetSet !== null;
     return {
-      enabled: values.enabled === '1' && targetSet !== null,
+      enabled,
       targetSet,
       pdpCdbSha256: parsePdpCdbFingerprint(values.pdp_cdb_sha256),
+      allowCdtKey7: enabled && values.allow_cdt_key7 === '1',
     };
   }
 
@@ -2272,6 +2409,7 @@
     compareClusterEstimates,
     estimateAllSets,
     inferRunningSetFromScmi,
+    inferRunningSetDetailed,
     computeBootSetStatus,
     parseQptSample,
     parseQptStreamFrame,

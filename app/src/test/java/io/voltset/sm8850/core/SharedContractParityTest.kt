@@ -221,20 +221,25 @@ class SharedContractParityTest {
             ),
         )
         val setEstimates = VoltageSetEstimator.estimateAll(pdpCdb.sets, baselinePoints, limits)
-        val scmiInferredIndex = VoltageSetEstimator.inferRunningSetFromScmi(
+        val scmiHints = listOfNotNull(
+            prevTarget,
+            firstSdam?.let { if (it == 0) 1 else it.takeIf { idx -> idx in 1..7 } },
+        ).distinct()
+        val scmiInference = VoltageSetEstimator.inferRunningSetDetailed(
             sets = pdpCdb.sets,
             scmiPoints = scmiPoints,
             baselinePoints = baselinePoints,
             setEstimates = setEstimates,
             cdtStatus = cdtStatus,
-            preferredHintSetIds = listOfNotNull(prevTarget, firstSdam?.takeIf { it in 1..7 }),
+            preferredHintSetIds = scmiHints,
         )
         val bootSet = BootSetStatus(
             firstSdamIndex = firstSdam,
             previousTargetIndex = prevTarget,
             stagedThisBootIndex = stagedThis,
             firmwareIndex = firmwareOverride,
-            scmiInferredIndex = scmiInferredIndex,
+            scmiInferredIndex = scmiInference.setId,
+            scmiInferenceSummary = scmiInference.summary,
         )
         val activeSet = bootSet.runningIndex?.let { id -> pdpCdb.sets.firstOrNull { it.setId == id } }
         val diffRows = ScmiPlanParser.diff(scmiPoints, baselinePoints, activeSet)

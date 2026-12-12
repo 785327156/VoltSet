@@ -106,4 +106,107 @@ class BootSetStatusTest {
         assertEquals(1, unapplied.scmiSwitchReferenceIndex)
         assertFalse(unapplied.isSdamResetAfterBoot(6))
     }
+
+    @Test
+    fun zeroAfterExplicitSet1RestoresStockWithoutMismatch() {
+        val afterSet1 = BootSetStatus(
+            firstSdamIndex = 0,
+            previousTargetIndex = 1,
+            stagedThisBootIndex = null,
+            firmwareIndex = null,
+        )
+        assertTrue(afterSet1.stockResetToZeroAfterSet1)
+        assertFalse(afterSet1.rebootReadbackMismatch)
+        assertFalse(afterSet1.inferredFromScmi)
+        assertEquals(1, afterSet1.runningIndex)
+        assertNull(afterSet1.pendingIndex(0))
+        assertEquals(6, afterSet1.pendingIndex(6))
+
+        val initialZero = BootSetStatus(0, null, null, null)
+        assertFalse(initialZero.stockResetToZeroAfterSet1)
+        assertNull(initialZero.runningIndex)
+
+        val droppedFrom6ToZero = BootSetStatus(0, 6, null, null)
+        assertFalse(droppedFrom6ToZero.stockResetToZeroAfterSet1)
+        assertTrue(droppedFrom6ToZero.rebootReadbackMismatch)
+        assertNull(droppedFrom6ToZero.runningIndex)
+    }
+
+    @Test
+    fun scmiInferenceSummaryIsIncludedInCompatibilityTextReport() {
+        val bootSet = BootSetStatus(
+            firstSdamIndex = 1,
+            previousTargetIndex = 6,
+            stagedThisBootIndex = null,
+            firmwareIndex = null,
+            scmiInferredIndex = null,
+            scmiInferenceSummary = "误差超限(最接近Set 6 err=4.2mV max=8mV)",
+        )
+        val input = CompatibilityInput(
+            socModel = "SM8850",
+            isSm8850 = true,
+            pageSizeBytes = 16384,
+            debugfsPath = "/sys/kernel/debug",
+            debugfsPrivateNs = false,
+            adjBackend = AdjBackend.DEBUGFS,
+            adjAvailable = true,
+            adjSetNodePresent = true,
+            adjError = null,
+            sdamCpussIndex = 1,
+            sdamGlobalIndex = 1,
+            reg7151Hex = "19",
+            pdpCdbPath = "/dev/block/by-name/pdp_cdb_a",
+            pdpCdb = null,
+            pdpCdbError = null,
+            pdpFwPath = null,
+            pdpHardwareLimits = null,
+            pdpFwError = null,
+            cdtStatus = CdtStatus(CdtState.STOCK, 6, 0, emptyList(), "stock"),
+            scmiModuleAsset = null,
+            scmiSource = ScmiDataSource.ENERGY_MODEL,
+            scmiError = null,
+            scmiPoints = emptyList(),
+        )
+        val snap = DeviceSnapshot(
+            bootId = "boot-1",
+            socModel = "SM8850",
+            deviceModel = "25113PN0EC",
+            deviceName = "test",
+            slotSuffix = "_a",
+            kernelRelease = "6.12.0",
+            pageSizeBytes = 16384,
+            isSm8850 = true,
+            debugfsPath = "/sys/kernel/debug",
+            debugfsPrivateNs = false,
+            adjBackend = AdjBackend.DEBUGFS,
+            adjAvailable = true,
+            adjSetNodePresent = true,
+            adjError = null,
+            bootSet = bootSet,
+            sdamCpussIndex = 1,
+            sdamGlobalIndex = 1,
+            reg7151Hex = "19",
+            pdpCdbPath = "/dev/block/by-name/pdp_cdb_a",
+            pdpCdbSha256 = null,
+            pdpCdb = null,
+            pdpCdbError = null,
+            pdpFwPath = null,
+            pdpHardwareLimits = null,
+            pdpFwError = null,
+            cdtPath = null,
+            cdtStatus = CdtStatus(CdtState.STOCK, 6, 0, emptyList(), "stock"),
+            scmiModuleAsset = null,
+            scmiSource = ScmiDataSource.ENERGY_MODEL,
+            scmiError = null,
+            scmiPoints = emptyList(),
+            qualityReport = null,
+            baselineSource = BaselineSource.NONE,
+            baselinePoints = null,
+            voltageDiffRows = emptyList(),
+            setEstimates = emptyMap(),
+            compatibility = CompatibilityChecker.evaluate(input),
+        )
+        val report = CompatibilityChecker.formatTextReport(snap, "0.6.4")
+        assertTrue(report.contains("SCMI核对=—(误差超限(最接近Set 6 err=4.2mV max=8mV))"))
+    }
 }

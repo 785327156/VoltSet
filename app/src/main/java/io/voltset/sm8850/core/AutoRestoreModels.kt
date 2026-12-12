@@ -5,6 +5,7 @@ data class AutoRestoreConfig(
     val enabled: Boolean = false,
     val targetSet: Int? = null,
     val pdpCdbSha256: String? = null,
+    val allowCdtKey7: Boolean = false,
 )
 
 /** Last execution record written by `boot-completed.sh` (`voltset.sh auto_restore`). */
@@ -37,6 +38,7 @@ object AutoRestoreParser {
         var enabledRaw = false
         var targetSet: Int? = null
         var hash: String? = null
+        var allowCdtRaw = false
         for (line in raw.lineSequence()) {
             val eq = line.indexOf('=')
             if (eq <= 0) continue
@@ -46,12 +48,15 @@ object AutoRestoreParser {
                 "enabled" -> enabledRaw = v == "1"
                 "target_set" -> targetSet = v.toIntOrNull()?.takeIf { it in 2..7 }
                 "pdp_cdb_sha256" -> hash = parsePdpCdbFingerprint(v)
+                "allow_cdt_key7" -> allowCdtRaw = v == "1"
             }
         }
+        val effectiveEnabled = enabledRaw && targetSet != null
         return AutoRestoreConfig(
-            enabled = enabledRaw && targetSet != null,
+            enabled = effectiveEnabled,
             targetSet = targetSet,
             pdpCdbSha256 = hash,
+            allowCdtKey7 = effectiveEnabled && allowCdtRaw,
         )
     }
 

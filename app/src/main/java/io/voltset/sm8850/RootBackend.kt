@@ -238,6 +238,7 @@ internal class RootBackend(private val context: Context) {
         targetSet: Int?,
         bootId: String?,
         pdpCdbSha256: String?,
+        allowCdtKey7: Boolean = false,
     ): AutoRestoreConfig {
         val cleanTarget = targetSet?.takeIf { it in 2..7 }
         if (enabled) {
@@ -245,11 +246,18 @@ internal class RootBackend(private val context: Context) {
             val validHash = AutoRestoreParser.parsePdpCdbFingerprint(pdpCdbSha256)
                 ?: error("缺少有效的 pdp_cdb 指纹，请刷新后重试")
             val chosen = cleanTarget ?: error("目标档位必须为 Set 2..7")
-            execute(listOf("set_auto_restore", "1", chosen.toString(), validBoot, validHash), 16 * 1024)
-            return AutoRestoreConfig(enabled = true, targetSet = chosen, pdpCdbSha256 = validHash)
+            val args = listOf("set_auto_restore", "1", chosen.toString(), validBoot, validHash) +
+                if (allowCdtKey7) listOf("allow_cdt") else emptyList()
+            execute(args, 16 * 1024)
+            return AutoRestoreConfig(
+                enabled = true,
+                targetSet = chosen,
+                pdpCdbSha256 = validHash,
+                allowCdtKey7 = allowCdtKey7,
+            )
         } else {
             execute(listOf("set_auto_restore", "0", cleanTarget?.toString().orEmpty()), 16 * 1024)
-            return AutoRestoreConfig(enabled = false, targetSet = cleanTarget, pdpCdbSha256 = null)
+            return AutoRestoreConfig(enabled = false, targetSet = cleanTarget, pdpCdbSha256 = null, allowCdtKey7 = false)
         }
     }
 
@@ -397,20 +405,25 @@ internal class RootBackend(private val context: Context) {
             baselinePoints = baselinePoints,
             limits = pdpHardwareLimits,
         )
-        val scmiInferredIdx = VoltageSetEstimator.inferRunningSetFromScmi(
+        val scmiHints = listOfNotNull(
+            prevTargetIdx,
+            firstSdamIdx?.let { if (it == 0) 1 else it.takeIf { idx -> idx in 1..7 } },
+        ).distinct()
+        val scmiInference = VoltageSetEstimator.inferRunningSetDetailed(
             sets = pdpCdb?.sets.orEmpty(),
             scmiPoints = scmiPoints,
             baselinePoints = baselinePoints,
             setEstimates = setEstimates,
             cdtStatus = cdtStatus,
-            preferredHintSetIds = listOfNotNull(prevTargetIdx, firstSdamIdx?.takeIf { it in 1..7 }),
+            preferredHintSetIds = scmiHints,
         )
         val bootSet = BootSetStatus(
             firstSdamIndex = firstSdamIdx,
             previousTargetIndex = prevTargetIdx,
             stagedThisBootIndex = stagedThisBootIdx,
             firmwareIndex = firmwareOverrideIdx,
-            scmiInferredIndex = scmiInferredIdx,
+            scmiInferredIndex = scmiInference.setId,
+            scmiInferenceSummary = scmiInference.summary,
         )
         val activeSet = bootSet.runningIndex?.let { id -> pdpCdb?.sets?.firstOrNull { it.setId == id } }
         val diffRows = ScmiPlanParser.diff(scmiPoints, baselinePoints, activeSet)

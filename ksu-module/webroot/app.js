@@ -187,11 +187,16 @@
       throw new Error('原厂基线缺少完整的 CPU 集群数据');
     }
     const estimates = C.estimateAllSets(snap.pdpCdb ? snap.pdpCdb.sets : [], points, snap.pdpHardwareLimits);
-    const scmiHints = [
-      snap.bootSet.previousTargetIndex,
-      snap.bootSet.firstSdamIndex >= 1 && snap.bootSet.firstSdamIndex <= 7 ? snap.bootSet.firstSdamIndex : null,
-    ].filter((x) => x !== null && x !== undefined);
-    const scmiInferredIndex = C.inferRunningSetFromScmi(
+    const firstSdamHint =
+      snap.bootSet.firstSdamIndex === 0
+        ? 1
+        : snap.bootSet.firstSdamIndex >= 1 && snap.bootSet.firstSdamIndex <= 7
+        ? snap.bootSet.firstSdamIndex
+        : null;
+    const scmiHints = Array.from(
+      new Set([snap.bootSet.previousTargetIndex, firstSdamHint].filter((x) => x !== null && x !== undefined))
+    );
+    const scmiInference = C.inferRunningSetDetailed(
       snap.pdpCdb ? snap.pdpCdb.sets : [],
       snap.scmiPoints,
       points,
@@ -204,7 +209,8 @@
       previousTargetIndex: snap.bootSet.previousTargetIndex,
       stagedThisBootIndex: snap.bootSet.stagedThisBootIndex,
       firmwareIndex: snap.bootSet.firmwareIndex,
-      scmiInferredIndex,
+      scmiInferredIndex: scmiInference.setId,
+      scmiInferenceSummary: scmiInference.summary,
     });
     const activeSet =
       updatedBootSet.runningIndex !== null && snap.pdpCdb
@@ -233,21 +239,28 @@
     } catch (_) {}
   }
 
-  async function saveAutoRestoreConfig(enabled, targetSet, quiet = false) {
+  async function saveAutoRestoreConfig(enabled, targetSet, quiet = false, allowCdtKey7 = false) {
     const cleanTarget = Number.isInteger(targetSet) && targetSet >= 2 && targetSet <= 7 ? targetSet : null;
     const snap = state.snapshot;
     const pdpCdbSha256 = enabled && snap ? snap.pdpCdbSha256 : null;
     if (enabled && (!cleanTarget || !pdpCdbSha256)) {
       throw new Error('缺少可核对的 pdp_cdb 设备状态，请刷新后重试');
     }
+    const effectiveAllowCdt = Boolean(enabled && allowCdtKey7);
     const args = enabled
-      ? ['set_auto_restore', '1', cleanTarget, snap.bootId, pdpCdbSha256]
+      ? ['set_auto_restore', '1', cleanTarget, snap.bootId, pdpCdbSha256, ...(effectiveAllowCdt ? ['allow_cdt'] : [])]
       : ['set_auto_restore', '0', cleanTarget ?? ''];
     await runBackendSmall(args);
-    const cfg = { enabled, targetSet: cleanTarget, pdpCdbSha256 };
+    const cfg = { enabled, targetSet: cleanTarget, pdpCdbSha256, allowCdtKey7: effectiveAllowCdt };
     state.autoRestore = cfg;
     if (!quiet) {
-      showToast(cfg.enabled ? `已开启开机自动写入：每次开机写入 Set ${cfg.targetSet}` : '已关闭开机自动写入');
+      showToast(
+        cfg.enabled && cfg.allowCdtKey7
+          ? `已高风险开启开机自动写入（含 CDT Key 7）：每次开机写入 Set ${cfg.targetSet}`
+          : cfg.enabled
+          ? `已开启开机自动写入：每次开机写入 Set ${cfg.targetSet}`
+          : '已关闭开机自动写入'
+      );
     }
   }
 
@@ -589,6 +602,7 @@
           stagedThisBootIndex: newCpuss,
           firmwareIndex: snap.bootSet.firmwareIndex,
           scmiInferredIndex: snap.bootSet.scmiInferredIndex ?? null,
+          scmiInferenceSummary: snap.bootSet.scmiInferenceSummary ?? null,
         }),
         sdamCpussIndex: newCpuss,
         sdamGlobalIndex: newGlobal,
@@ -608,7 +622,7 @@
           state.autoRestore.targetSet !== newCpuss &&
           state.autoRestore.pdpCdbSha256 && state.autoRestore.pdpCdbSha256 === snap.pdpCdbSha256) {
         try {
-          await saveAutoRestoreConfig(true, newCpuss, true);
+          await saveAutoRestoreConfig(true, newCpuss, true, Boolean(state.autoRestore.allowCdtKey7));
           syncNote = `（开机自动写入已同步为 Set ${newCpuss}）`;
         } catch (error) {
           syncNote = `；同步开机目标失败：${error.message}。请核对开机配置。`;
@@ -684,6 +698,7 @@
     let liveDetail = '读取固件或开机首次记录中';
     if (snap.bootSet.firmwareIndex != null) liveDetail = 'pdp_cdb 强制覆盖生效中';
     else if (snap.bootSet.inferredFromScmi) liveDetail = 'SCMI 实测确认';
+    else if (snap.bootSet.stockResetToZeroAfterSet1 && running === 1) liveDetail = '还原 Set 1 后默认档';
     else if (running !== null) liveDetail = '由本次开机首次 SDAM 读回推定';
     else if (snap.bootSet.firstSdamIndex === 0 && snap.bootSet.previousTargetIndex == null) liveDetail = 'SDAM 初始索引 0';
     else if (snap.bootSet.rebootReadbackMismatch) liveDetail = '重启后 SDAM 与上次写入不一致';
@@ -733,7 +748,9 @@
           readbackNotice = `<div class="banner warn">重启后读回不一致。上次写入 Set ${prevTarget}，本次首次读回 ${observed}。若有原厂基线，将通过 SCMI 实测核对实际生效档位。</div>`;
         }
       } else {
-        readbackNotice = `<div class="good-text" style="font-size:12px">重启后 SDAM 读回与上次写入一致 · Set ${firstRead}</div>`;
+        readbackNotice = snap.bootSet.stockResetToZeroAfterSet1
+          ? `<div class="good-text" style="font-size:12px">重启后 SDAM 归零（索引 0，默认 Set 1），与上次还原 Set 1 一致</div>`
+          : `<div class="good-text" style="font-size:12px">重启后 SDAM 读回与上次写入一致 · Set ${firstRead}</div>`;
       }
     }
 
@@ -749,6 +766,14 @@
         lines.push(`<div class="tnum" style="font-size:12px">大核 PDP1：${esc(C.formatRange(meas1.minDeltaMv, meas1.maxDeltaMv))}（降压 ${meas1.loweredBins}/${meas1.totalBins} 档）</div>`);
       }
       measuredBox = `<div class="${hasLowered ? 'banner good' : 'subbox'}"><div class="label-xs" style="font-weight:600">本机实测 SCMI 降幅</div>${lines.join('')}</div>`;
+    } else if (
+      snap.baselineSource === 'NONE' &&
+      !snap.scmiError &&
+      snap.bootSet.firstSdamIndex === 0 &&
+      snap.bootSet.previousTargetIndex == null &&
+      !snap.overrideLockedByFirmware
+    ) {
+      measuredBox = `<div class="banner info">检测到出厂默认索引 0：点击下方「还原默认 Set 1」并重启一次，即可自动采集原厂基线，后续每次开机都将支持 SCMI 实测核对。</div>`;
     }
 
     const pendingBanner = snap.pendingReboot
@@ -920,20 +945,30 @@
       (snap.bootCpussIndex >= 2 && snap.bootCpussIndex <= 7 ? snap.bootCpussIndex : null) ||
       (sets.length ? sets[sets.length - 1].setId : 2);
 
-    let blockReason = null;
-    if (!snap.canWriteOverrides) blockReason = '缺少 SDAM 写入权限或接口';
-    else if (snap.overrideLockedByFirmware) blockReason = 'pdp_cdb 固件已强制锁档';
-    else if (snap.cdtStatus.key7Enabled) blockReason = '检测到 CDT Key 7 开启（叠加降压危险）';
-    else if (!['EMPTY', 'STOCK'].includes(snap.cdtStatus.state)) blockReason = '无法确认 CDT Key 7 已关闭';
-    else if (!snap.pdpCdbSha256) blockReason = '缺少 pdp_cdb 指纹';
-    else if (snap.compatibility.level === 'UNSUPPORTED') blockReason = '当前设备兼容性检测未通过';
-    else if (!sets.length) blockReason = '未检测到 Set 2..7 档位';
+    const cdtKey7Risk = Boolean(snap.cdtStatus && snap.cdtStatus.key7Enabled);
+    let hardBlockReason = null;
+    if (!snap.canWriteOverrides) hardBlockReason = '缺少 SDAM 写入权限或接口';
+    else if (snap.overrideLockedByFirmware) hardBlockReason = 'pdp_cdb 固件已强制锁档';
+    else if (!['EMPTY', 'STOCK', 'SLT_ENABLED'].includes(snap.cdtStatus.state)) hardBlockReason = '无法确认 CDT 分区状态';
+    else if (!snap.pdpCdbSha256) hardBlockReason = '缺少 pdp_cdb 指纹';
+    else if (snap.compatibility.level === 'UNSUPPORTED') hardBlockReason = '当前设备兼容性检测未通过';
+    else if (!sets.length) hardBlockReason = '未检测到 Set 2..7 档位';
 
     const ar = state.autoRestore;
     const needsReview = ar.enabled && (!ar.pdpCdbSha256 || ar.pdpCdbSha256 !== snap.pdpCdbSha256);
     const chipHtml = ar.enabled
-      ? `<span class="chip ${needsReview ? '' : 'good'} tnum">${needsReview ? '待确认' : '已开启'} · Set ${ar.targetSet}</span>`
+      ? `<span class="chip ${needsReview || ar.allowCdtKey7 ? 'warn' : 'good'} tnum">${
+          needsReview ? '待确认' : ar.allowCdtKey7 ? '已开启(含CDT风险)' : '已开启'
+        } · Set ${ar.targetSet}</span>`
       : '<span class="chip">已关闭</span>';
+    const cdtRiskBanner =
+      !hardBlockReason && cdtKey7Risk
+        ? `<div class="banner danger">${
+            ar.enabled && !ar.allowCdtKey7
+              ? '检测到 CDT Key 7 开启：当前未授权高风险忽略 CDT，开机自动补写会被跳过。可手动确认强制开启，或先恢复原厂 CDT；开启 CDT 期间原厂基线采集与 SCMI 核对仍保持禁用。'
+              : '高风险提示：检测到 CDT Key 7 开启（叠加降压危险）。默认禁止开机自动补写，需点击下方“高风险开启自动写”并二次确认；开启 CDT 期间原厂基线采集与 SCMI 核对仍保持禁用。'
+          }</div>`
+        : '';
 
     const optionsHtml = sets
       .map((s) => `<option value="${s.setId}" ${s.setId === defaultTarget ? 'selected' : ''}>Set ${s.setId}</option>`)
@@ -953,18 +988,18 @@
           </div>
           ${chipHtml}
         </div>
-        ${blockReason ? `<div class="banner warn">${esc(blockReason)}</div>` : ''}
+        ${hardBlockReason ? `<div class="banner warn">${esc(hardBlockReason)}</div>` : cdtRiskBanner}
         ${needsReview ? '<div class="banner warn">pdp_cdb 指纹缺失或已变化。确认目标档位后，关闭再开启自动写入。</div>' : ''}
         <div class="row-between">
           <div class="row">
             <span class="muted">目标档位</span>
-            <select id="autoRestoreSelect" ${!controlsEnabled || Boolean(blockReason) || needsReview ? 'disabled' : ''}>
+            <select id="autoRestoreSelect" ${!controlsEnabled || Boolean(hardBlockReason) || needsReview ? 'disabled' : ''}>
               ${optionsHtml}
             </select>
           </div>
-          <button type="button" id="autoRestoreToggleBtn" class="${ar.enabled ? '' : 'primary'}" ${
-            !controlsEnabled || (!ar.enabled && Boolean(blockReason)) ? 'disabled' : ''
-          }>${ar.enabled ? '关闭开机自动写' : '开启开机自动写'}</button>
+          <button type="button" id="autoRestoreToggleBtn" class="${ar.enabled ? '' : cdtKey7Risk ? 'danger' : 'primary'}" ${
+            !controlsEnabled || (!ar.enabled && Boolean(hardBlockReason)) ? 'disabled' : ''
+          }>${ar.enabled ? '关闭开机自动写' : cdtKey7Risk ? '高风险开启自动写' : '开启开机自动写'}</button>
         </div>
         ${lastLine}
         <div class="muted" style="font-size:12px">开机完成后核对固件、CDT 和重启原因，SDAM2 掉档时才补写并回读。写入在下次重启生效，由你决定何时重启。</div>
@@ -1623,14 +1658,15 @@
         const chosen = Number.parseInt(arSel.value, 10);
         if (!(chosen >= 2 && chosen <= 7)) return;
         if (!state.autoRestore.enabled) {
-          state.autoRestore = { enabled: false, targetSet: chosen, pdpCdbSha256: null };
+          state.autoRestore = { enabled: false, targetSet: chosen, pdpCdbSha256: null, allowCdtKey7: false };
           return;
         }
         if (chosen === state.autoRestore.targetSet) return;
         state.busyAction = `正在更新开机目标为 Set ${chosen}…`;
         render();
         try {
-          await saveAutoRestoreConfig(true, chosen);
+          const cdtRisk = Boolean((state.snapshot && state.snapshot.cdtStatus && state.snapshot.cdtStatus.key7Enabled) || state.autoRestore.allowCdtKey7);
+          await saveAutoRestoreConfig(true, chosen, false, cdtRisk);
         } catch (e) {
           showToast(e.message || '保存配置失败');
         } finally {
@@ -1646,10 +1682,39 @@
         const nextEnabled = !state.autoRestore.enabled;
         const selVal = arSel ? Number.parseInt(arSel.value, 10) : state.autoRestore.targetSet;
         const target = selVal >= 2 && selVal <= 7 ? selVal : state.autoRestore.targetSet || 2;
+        const snapNow = state.snapshot;
+        if (nextEnabled && snapNow && snapNow.cdtStatus && snapNow.cdtStatus.key7Enabled) {
+          const modal = document.getElementById('modalContent');
+          modal.innerHTML = `
+            <div class="title-md">高风险确认：CDT Key 7 已开启</div>
+            <div>当前设备已启用 CDT Key 7（SLT+ACD），它会与 OEM Set ${target} 降压相互叠加（同一频点双重降压），极易导致死机或无法开机。</div>
+            <div class="banner warn">即使强行开启开机自动补写，原厂基线采集与 SCMI 档位反推仍会保持禁用，以免降压数据被 CDT 污染。若发生无法开机，需通过 Recovery 删除 /data/adb/voltset/persistent/auto-restore.conf 或强行重启排查。</div>
+            <div class="row-between" style="justify-content:flex-end">
+              <button id="modalCancel" type="button">取消</button>
+              <button id="modalConfirm" class="danger" type="button">已知晓风险，强制开启</button>
+            </div>
+          `;
+          openModal();
+          document.getElementById('modalCancel').onclick = closeModal;
+          document.getElementById('modalConfirm').onclick = async () => {
+            closeModal();
+            state.busyAction = '正在高风险开启开机自动写入…';
+            render();
+            try {
+              await saveAutoRestoreConfig(true, target, false, true);
+            } catch (e) {
+              showToast(e.message || '更新开机自动写失败');
+            } finally {
+              state.busyAction = null;
+              render();
+            }
+          };
+          return;
+        }
         state.busyAction = nextEnabled ? '正在开启开机自动写入…' : '正在关闭开机自动写入…';
         render();
         try {
-          await saveAutoRestoreConfig(nextEnabled, target);
+          await saveAutoRestoreConfig(nextEnabled, target, false, false);
         } catch (e) {
           showToast(e.message || '更新开机自动写失败');
         } finally {

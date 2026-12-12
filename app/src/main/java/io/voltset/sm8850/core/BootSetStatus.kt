@@ -7,14 +7,28 @@ data class BootSetStatus(
     val stagedThisBootIndex: Int?,
     val firmwareIndex: Int?,
     val scmiInferredIndex: Int? = null,
+    val scmiInferenceSummary: String? = null,
 ) {
+    /** Firmware cleared SDAM2 to 0 on reboot right after the user explicitly restored Set 1. */
+    val stockResetToZeroAfterSet1: Boolean
+        get() = previousTargetIndex == 1 && firstSdamIndex == 0
+
     val rebootReadbackMismatch: Boolean
-        get() = previousTargetIndex != null && firstSdamIndex != null && previousTargetIndex != firstSdamIndex
+        get() = previousTargetIndex != null && firstSdamIndex != null &&
+            previousTargetIndex != firstSdamIndex && !stockResetToZeroAfterSet1
+
+    private val sdamConfirmedIndex: Int?
+        get() = when {
+            rebootReadbackMismatch -> null
+            firstSdamIndex != null && firstSdamIndex in 1..7 -> firstSdamIndex
+            stockResetToZeroAfterSet1 -> 1
+            else -> null
+        }
 
     /** True when SDAM alone could not confirm the running Set, so live SCMI verified it against baseline. */
     val inferredFromScmi: Boolean
         get() = firmwareIndex == null &&
-            !(firstSdamIndex != null && firstSdamIndex in 1..7 && !rebootReadbackMismatch) &&
+            sdamConfirmedIndex == null &&
             scmiInferredIndex != null && scmiInferredIndex in 1..7
 
     /** True when SDAM kept an undervolt Set across reboot, yet live SCMI still matches stock Set 1. */
@@ -25,7 +39,7 @@ data class BootSetStatus(
 
     val runningIndex: Int?
         get() = firmwareIndex
-            ?: firstSdamIndex?.takeIf { it in 1..7 && !rebootReadbackMismatch }
+            ?: sdamConfirmedIndex
             ?: scmiInferredIndex?.takeIf { it in 1..7 }
 
     /** Use the SCMI inference when it is the only evidence or differs from the SDAM-based Set. */

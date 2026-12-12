@@ -1,5 +1,6 @@
 package io.voltset.sm8850.core
 
+import java.util.Locale
 import kotlin.math.abs
 
 /** Per-frequency simulation result under the device's stock baseline and `pdp` hardware limits. */
@@ -165,9 +166,19 @@ object VoltageSetEstimator {
         )
     }
 
+    /** Result of SCMI running-Set inference with a concise diagnostic summary for reports. */
+    data class ScmiInferenceResult(val setId: Int?, val summary: String)
+
     /**
      * Infers the actively running OEM Set (1..7) by comparing live SCMI voltages against the
      * device's Set 1 stock baseline and each Set's predicted CX profile.
+     *
+     * Uses two passes:
+     * 1. Exact zero-drift match against the baseline (`drift = 0`). Returns immediately whenever
+     *    any Set satisfies Pass 1 (avoiding false-positive drift absorption on exact ties).
+     * 2. Bounded single-step (±4 mV) per-cluster CPRH cold-boot drift compensation when Pass 1
+     *    matches nothing, still requiring strict post-shift alignment so unaligned/arbitrary curves
+     *    are rejected.
      *
      * Safety boundaries:
      * - Refuses inference when CDT Key 7 is active or CDT status is unverified (CDT shifts SCMI).
@@ -182,26 +193,58 @@ object VoltageSetEstimator {
         setEstimates: Map<Int, SetDeviceEstimate>,
         cdtStatus: CdtStatus,
         preferredHintSetIds: List<Int> = emptyList(),
-    ): Int? {
-        if (cdtStatus.key7Enabled || (cdtStatus.state != CdtState.EMPTY && cdtStatus.state != CdtState.STOCK)) {
-            return null
+    ): Int? = inferRunningSetDetailed(
+        sets = sets,
+        scmiPoints = scmiPoints,
+        baselinePoints = baselinePoints,
+        setEstimates = setEstimates,
+        cdtStatus = cdtStatus,
+        preferredHintSetIds = preferredHintSetIds,
+    ).setId
+
+    fun inferRunningSetDetailed(
+        sets: List<VoltageSetProfile>,
+        scmiPoints: List<ScmiPoint>,
+        baselinePoints: List<ScmiPoint>?,
+        setEstimates: Map<Int, SetDeviceEstimate>,
+        cdtStatus: CdtStatus,
+        preferredHintSetIds: List<Int> = emptyList(),
+    ): ScmiInferenceResult {
+        if (cdtStatus.key7Enabled) {
+            return ScmiInferenceResult(null, "已跳过(CDT Key 7 已开启)")
         }
-        if (sets.isEmpty() || scmiPoints.isEmpty() || baselinePoints.isNullOrEmpty()) return null
+        if (cdtStatus.state != CdtState.EMPTY && cdtStatus.state != CdtState.STOCK) {
+            return ScmiInferenceResult(null, "已跳过(CDT 状态未确认)")
+        }
+        if (baselinePoints.isNullOrEmpty()) return ScmiInferenceResult(null, "无原厂基线")
+        if (scmiPoints.isEmpty()) return ScmiInferenceResult(null, "无 SCMI 数据")
+        if (sets.isEmpty()) return ScmiInferenceResult(null, "无 pdp_cdb 档位表")
 
         val baseByKey = baselinePoints
             .filter { it.exactFormulaMatch }
             .associateBy { it.domain to it.freqKhz }
         val comparableLive = scmiPoints.filter { it.exactFormulaMatch && (it.domain to it.freqKhz) in baseByKey }
-        if (comparableLive.size < MIN_SCMI_MATCH_BINS) return null
+        if (comparableLive.size < MIN_SCMI_MATCH_BINS) {
+            return ScmiInferenceResult(null, "可比频点不足(${comparableLive.size}<$MIN_SCMI_MATCH_BINS)")
+        }
 
+        data class ResidualPoint(val domain: Int, val residualMv: Int)
+        data class PreparedCandidate(
+            val profile: VoltageSetProfile,
+            val useLimits: Boolean,
+            val residuals: List<ResidualPoint>,
+        )
         data class Candidate(
             val setId: Int,
             val isNoOp: Boolean,
             val meanErr: Double,
+            val driftPenalty: Int,
             val maxErr: Int,
+            val driftLabel: String = "",
         )
+        data class UnshiftedFit(val setId: Int, val meanErr: Double, val maxErr: Int)
 
-        val accepted = mutableListOf<Candidate>()
+        val prepared = mutableListOf<PreparedCandidate>()
         for (profile in sets) {
             if (profile.setId !in 1..7) continue
             val est = setEstimates[profile.setId]
@@ -215,11 +258,7 @@ object VoltageSetEstimator {
             }
             val useLimits = estByKey.isNotEmpty() && comparableLive.all { (it.domain to it.freqKhz) in estByKey }
 
-            var absSum = 0L
-            var maxErr = 0
-            var maxBelow = 0
-            var within4 = 0
-            var count = 0
+            val residuals = ArrayList<ResidualPoint>(comparableLive.size)
             for (point in comparableLive) {
                 val key = point.domain to point.freqKhz
                 val pred = if (useLimits) {
@@ -232,41 +271,150 @@ object VoltageSetEstimator {
                     val rem = raw and 3
                     if (rem != 0) raw + 4 - rem else raw
                 }
-                val err = abs(point.voltageMv - pred)
-                val below = pred - point.voltageMv
+                residuals += ResidualPoint(domain = point.domain, residualMv = point.voltageMv - pred)
+            }
+            if (residuals.size >= MIN_SCMI_MATCH_BINS) {
+                prepared += PreparedCandidate(profile = profile, useLimits = useLimits, residuals = residuals)
+            }
+        }
+        if (prepared.isEmpty()) return ScmiInferenceResult(null, "无可比档位")
+
+        fun fmtErr(v: Double): String = String.format(Locale.US, "%.1f", v)
+
+        fun resolveContenders(accepted: MutableList<Candidate>, pass2: Boolean): ScmiInferenceResult? {
+            if (accepted.isEmpty()) return null
+            accepted.sortWith(compareBy({ it.meanErr }, { it.driftPenalty }, { it.maxErr }, { it.setId }))
+            val best = accepted.first()
+            val contenders = accepted.filter { it.meanErr <= best.meanErr + 0.5 }
+            val errStr = fmtErr(best.meanErr)
+            val prefix = if (pass2) "Pass2漂移${best.driftLabel}" else "Pass1"
+            if (contenders.size == 1) {
+                return ScmiInferenceResult(best.setId, "$prefix(err=${errStr}mV)")
+            }
+            val ids = contenders.joinToString("/") { it.setId.toString() }
+            for (hint in preferredHintSetIds) {
+                if (contenders.any { it.setId == hint }) {
+                    return ScmiInferenceResult(hint, "${prefix}提示消歧(候选${ids}, err=${errStr}mV)")
+                }
+            }
+            if (contenders.all { it.isNoOp } && contenders.any { it.setId == 1 }) {
+                return ScmiInferenceResult(1, "${prefix}默认(候选${ids})")
+            }
+            val tiePrefix = if (pass2) "Pass2平票" else "平票无法区分"
+            return ScmiInferenceResult(null, "$tiePrefix(候选${ids}, err=${errStr}mV)")
+        }
+
+        // Pass 1: exact zero-drift match. Return immediately if any Set qualifies.
+        val pass1Accepted = mutableListOf<Candidate>()
+        var closestUnshifted: UnshiftedFit? = null
+        for (item in prepared) {
+            var absSum = 0L
+            var maxErr = 0
+            var maxBelow = 0
+            var within4 = 0
+            for (rp in item.residuals) {
+                val err = abs(rp.residualMv)
+                val below = -rp.residualMv
                 absSum += err
                 if (err > maxErr) maxErr = err
                 if (below > maxBelow) maxBelow = below
                 if (err <= 4) within4++
-                count++
             }
-            if (count < MIN_SCMI_MATCH_BINS) continue
-            val meanErr = absSum.toDouble() / count.toDouble()
-            val within4Ratio = within4.toDouble() / count.toDouble()
-            val ok = if (useLimits) {
+            val count = item.residuals.size.toDouble()
+            val meanErr = absSum.toDouble() / count
+            val within4Ratio = within4.toDouble() / count
+            val candidateFit = UnshiftedFit(item.profile.setId, meanErr, maxErr)
+            if (closestUnshifted == null ||
+                candidateFit.meanErr < closestUnshifted.meanErr ||
+                (candidateFit.meanErr == closestUnshifted.meanErr &&
+                    (candidateFit.maxErr < closestUnshifted.maxErr ||
+                        (candidateFit.maxErr == closestUnshifted.maxErr && candidateFit.setId < closestUnshifted.setId)))
+            ) {
+                closestUnshifted = candidateFit
+            }
+            val ok = if (item.useLimits) {
                 meanErr <= 2.5 && within4Ratio >= 0.85 && maxErr <= 8
             } else {
                 meanErr <= 3.0 && within4Ratio >= 0.80 && maxBelow <= 8
             }
             if (ok) {
-                accepted += Candidate(
-                    setId = profile.setId,
-                    isNoOp = profile.clus0.isNoOp && profile.clus1.isNoOp,
+                pass1Accepted += Candidate(
+                    setId = item.profile.setId,
+                    isNoOp = item.profile.clus0.isNoOp && item.profile.clus1.isNoOp,
                     meanErr = meanErr,
+                    driftPenalty = 0,
                     maxErr = maxErr,
                 )
             }
         }
-        if (accepted.isEmpty()) return null
-        accepted.sortWith(compareBy({ it.meanErr }, { it.maxErr }, { it.setId }))
-        val best = accepted.first()
-        val contenders = accepted.filter { it.meanErr <= best.meanErr + 0.5 }
-        if (contenders.size == 1) return best.setId
-        for (hint in preferredHintSetIds) {
-            if (contenders.any { it.setId == hint }) return hint
+        resolveContenders(pass1Accepted, pass2 = false)?.let { return it }
+
+        // Pass 2: bounded single-step (±4 mV) per-cluster CPRH cold-boot drift compensation.
+        val pass2Accepted = mutableListOf<Candidate>()
+        val driftOptions = intArrayOf(0, -4, 4)
+        for (item in prepared) {
+            val driftByDomain = HashMap<Int, Int>(4)
+            var driftPenalty = 0
+            for (domain in item.residuals.asSequence().map { it.domain }.distinct()) {
+                var bestDrift = 0
+                var bestScore = Long.MAX_VALUE
+                for (d in driftOptions) {
+                    var score = 0L
+                    for (rp in item.residuals) {
+                        if (rp.domain == domain) score += abs(rp.residualMv - d)
+                    }
+                    if (score < bestScore || (score == bestScore && abs(d) < abs(bestDrift))) {
+                        bestScore = score
+                        bestDrift = d
+                    }
+                }
+                driftByDomain[domain] = bestDrift
+                driftPenalty += abs(bestDrift)
+            }
+
+            var absSum = 0L
+            var maxErr = 0
+            var maxBelow = 0
+            var within4 = 0
+            for (rp in item.residuals) {
+                val drift = driftByDomain.getValue(rp.domain)
+                val err = abs(rp.residualMv - drift)
+                val below = -rp.residualMv + drift
+                absSum += err
+                if (err > maxErr) maxErr = err
+                if (below > maxBelow) maxBelow = below
+                if (err <= 4) within4++
+            }
+            val count = item.residuals.size.toDouble()
+            val shiftedMeanErr = absSum.toDouble() / count
+            val shiftedWithin4Ratio = within4.toDouble() / count
+            val ok = if (item.useLimits) {
+                shiftedMeanErr <= 1.5 && shiftedWithin4Ratio >= 0.90 && maxErr <= 4
+            } else {
+                shiftedMeanErr <= 2.0 && shiftedWithin4Ratio >= 0.85 && maxBelow <= 4
+            }
+            if (ok) {
+                val driftLabel = driftByDomain.keys.sorted().joinToString("/") { dom ->
+                    val d = driftByDomain.getValue(dom)
+                    if (d > 0) "+$d" else d.toString()
+                } + "mV"
+                pass2Accepted += Candidate(
+                    setId = item.profile.setId,
+                    isNoOp = item.profile.clus0.isNoOp && item.profile.clus1.isNoOp,
+                    meanErr = shiftedMeanErr,
+                    driftPenalty = driftPenalty,
+                    maxErr = maxErr,
+                    driftLabel = driftLabel,
+                )
+            }
         }
-        if (contenders.all { it.isNoOp } && contenders.any { it.setId == 1 }) return 1
-        return null
+        resolveContenders(pass2Accepted, pass2 = true)?.let { return it }
+
+        val closest = closestUnshifted!!
+        return ScmiInferenceResult(
+            null,
+            "误差超限(最接近Set ${closest.setId} err=${fmtErr(closest.meanErr)}mV max=${closest.maxErr}mV)",
+        )
     }
 
     private const val MIN_SCMI_MATCH_BINS = 8

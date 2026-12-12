@@ -464,10 +464,11 @@ object CompatibilityChecker {
         appendLine("debugfs: ${snapshot.debugfsPath ?: "none"}${if (snapshot.debugfsPrivateNs) " (private-ns)" else ""}")
         appendLine("SDAM: ${snapshot.sdamCpussIndex ?: "?"}/${snapshot.sdamGlobalIndex ?: "?"} 0x7151=${snapshot.reg7151Hex ?: "--"}")
         with(snapshot.bootSet) {
+            val summarySuffix = scmiInferenceSummary?.let { "($it)" }.orEmpty()
             appendLine(
                 "开机档推定=${runningIndex ?: "?"}${if (inferredFromScmi) "(SCMI实测)" else ""} 固件锁档=${firmwareIndex ?: "—"} " +
                     "本次首次读回=${firstSdamIndex ?: "?"} 上次启动写入=${previousTargetIndex ?: "—"} " +
-                    "SCMI核对=${scmiInferredIndex ?: "—"} 当前待重启=${snapshot.pendingSetIndex ?: "—"}",
+                    "SCMI核对=${scmiInferredIndex ?: "—"}$summarySuffix 当前待重启=${snapshot.pendingSetIndex ?: "—"}",
             )
         }
         appendLine()
