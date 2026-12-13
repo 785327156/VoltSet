@@ -41,6 +41,28 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 internal class RootBackend(private val context: Context) {
+    /** 应用内状态目录：不再依赖 /data/adb/voltset。 */
+    private val stateDir: File by lazy { File(context.noBackupFilesDir, "voltset").apply { mkdirs() } }
+
+    @Volatile
+    private var stateMigrated = false
+
+    /** 首次运行时把旧的 /data/adb/voltset 内容迁到私有目录（存在才迁，幂等）。 */
+    private fun ensureStateDir() {
+        if (stateMigrated) return
+        stateMigrated = true
+        val target = stateDir.absolutePath
+        val cmd = "mkdir -p '$target' && chmod 700 '$target' && " +
+            "if [ -d /data/adb/voltset ] && [ ! -e '$target/persistent' ]; then " +
+            "cp -a /data/adb/voltset/. '$target'/ 2>/dev/null || true; fi"
+        runCatching {
+            ProcessBuilder("su", "-c", cmd).redirectErrorStream(true).start().also { proc ->
+                proc.outputStream.close()
+                proc.waitFor()
+            }
+        }
+    }
+
     private val bundle: File by lazy {
         File(context.filesDir, ASSET_ROOT).also { dir ->
             synchronized(bundleInstallLock) { installBundle(dir) }
@@ -291,8 +313,16 @@ internal class RootBackend(private val context: Context) {
         }
     }
 
-    private fun backendArguments(args: List<String>): List<String> =
-        listOf("/system/bin/sh", File(bundle, "voltset.sh").path, bundle.path) + args
+    private fun backendArguments(args: List<String>): List<String> {
+        ensureStateDir()
+        return listOf(
+            "/system/bin/env",
+            "VOLTSET_STATE=${stateDir.absolutePath}",
+            "/system/bin/sh",
+            File(bundle, "voltset.sh").path,
+            bundle.path,
+        ) + args
+    }
 
     private fun parseStatusOutput(output: String): DeviceSnapshot {
         val reply = BackendOutput(output)

@@ -130,7 +130,8 @@ existing_debugfs_has_adj() {
     return 1
 }
 
-root=/data/adb/voltset
+# 状态目录可由应用注入（VOLTSET_STATE），缺省沿用通行的 /data/adb/voltset
+root=${VOLTSET_STATE:-/data/adb/voltset}
 persistent=$root/persistent
 session=$root/session
 last_set=$persistent/last-set
